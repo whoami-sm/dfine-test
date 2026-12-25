@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D-FINE phone speed test</title>
+<style>
+  body{margin:0;font:16px/1.45 system-ui,sans-serif;background:#0f1a14;color:#eef5f0}
+  main{max-width:640px;margin:auto;padding:16px}
+  h1{font-size:20px;margin:0 0 12px}
+  #view{position:relative;background:#000;border-radius:10px;overflow:hidden;min-height:180px}
+  #view video,#view img{width:100%;display:block}
+  #view canvas{position:absolute;inset:0;width:100%;height:100%}
+  .row{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0;align-items:center}
+  button,select,.file{font:inherit;padding:11px 14px;border-radius:8px;border:1px solid #4a6b58;background:#1c3126;color:inherit}
+  button.main{background:#2fa866;border-color:#2fa866;color:#04120a;font-weight:600}
+  button:disabled{opacity:.45}
+  .file input{display:none}
+  dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:12px 0;font-variant-numeric:tabular-nums}
+  dt{color:#a3bcae} dd{margin:0;font-weight:600}
+  #status{padding:10px 12px;background:#1c3126;border-radius:8px;overflow-wrap:anywhere}
+  #status.bad{background:#5a1f1f}
+</style>
+</head>
+<body>
+<main>
+  <h1>D-FINE phone speed test</h1>
+  <p id="status">Starting...</p>
+  <div class="row">
+    <label class="file">Choose model file<input id="modelFile" type="file" accept=".onnx"></label>
+    <label>Image size
+      <select id="size"><option>640</option><option>480</option><option>416</option><option>320</option></select>
+    </label>
+  </div>
+  <div id="view"><video id="video" playsinline muted hidden></video><img id="img" alt="Chosen photo" hidden><canvas id="boxes"></canvas></div>
+  <div class="row">
+    <button id="cam" class="main" disabled>Start camera</button>
+    <label class="file">Test a photo<input id="photo" type="file" accept="image/*"></label>
+    <button id="copy" disabled>Copy results</button>
+  </div>
+  <dl>
+    <dt>Last scan</dt><dd id="last">-</dd>
+    <dt>Average (last 20)</dt><dd id="avg">-</dd>
+    <dt>Scans per second</dt><dd id="fps">-</dd>
+    <dt>Scans done</dt><dd id="count">0</dd>
+    <dt>Threads</dt><dd id="threads">-</dd>
+    <dt>Found</dt><dd id="found">-</dd>
+  </dl>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/ort.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const NAMES = "person,bicycle,car,motorcycle,airplane,bus,train,truck,boat,traffic light,fire hydrant,stop sign,parking meter,bench,bird,cat,dog,horse,sheep,cow,elephant,bear,zebra,giraffe,backpack,umbrella,handbag,tie,suitcase,frisbee,skis,snowboard,sports ball,kite,baseball bat,baseball glove,skateboard,surfboard,tennis racket,bottle,wine glass,cup,fork,knife,spoon,bowl,banana,apple,sandwich,orange,broccoli,carrot,hot dog,pizza,donut,cake,chair,couch,potted plant,bed,dining table,toilet,tv,laptop,mouse,remote,keyboard,cell phone,microwave,oven,toaster,sink,refrigerator,book,clock,vase,scissors,teddy bear,hair drier,toothbrush".split(",");
+const MIN_SCORE = 0.3;
+let session = null, running = false, busy = false, stream = null, times = [], done = 0;
+const work = document.createElement("canvas");
+const wctx = work.getContext("2d", { willReadFrequently: true });
+
+function say(text, bad) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
+function reset() { times = []; done = 0; $("count").textContent = "0"; for (const k of ["last","avg","fps","found"]) $(k).textContent = "-"; $("copy").disabled = true; }
+
+async function load(buffer) {
+  stop(); session = null; $("cam").disabled = true; reset();
+  say("Loading the model into memory...");
+  const t = performance.now();
+  try {
+    session = await ort.InferenceSession.create(buffer, { executionProviders: ["wasm"] });
+    $("threads").textContent = self.crossOriginIsolated ? "several (isolated page)" : "1 (page is not isolated)";
+    $("cam").disabled = false;
+    say(`Model ready in ${((performance.now() - t) / 1000).toFixed(1)} s. Start the camera or test a photo.`);
+  } catch (e) { say("The model would not load: " + e.message, true); }
+}
+
+function toTensor(source, size) {
+  work.width = work.height = size;
+  wctx.drawImage(source, 0, 0, size, size);
+  const px = wctx.getImageData(0, 0, size, size).data, n = size * size, out = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) {
+    out[i] = px[i * 4] / 255; out[n + i] = px[i * 4 + 1] / 255; out[2 * n + i] = px[i * 4 + 2] / 255;
+  }
+  return new ort.Tensor("float32", out, [1, 3, size, size]);
+}
+
+function read(out) {
+  const scores = out.logits, boxes = out.pred_boxes;
+  if (!scores || !boxes) throw new Error("unexpected outputs: " + Object.keys(out).join(", "));
+  const [, q, c] = scores.dims, hits = [];
+  for (let i = 0; i < q; i++) {
+    let best = -Infinity, k = 0;
+    for (let j = 0; j < c; j++) { const v = scores.data[i * c + j]; if (v > best) { best = v; k = j; } }
+    const score = 1 / (1 + Math.exp(-best));
+    if (score >= MIN_SCORE) hits.push({ score, name: NAMES[k] || "class " + k, box: Array.from(boxes.data.slice(i * 4, i * 4 + 4)) });
+  }
+  return hits.sort((a, b) => b.score - a.score);
+}
+
+function draw(hits, w, h) {
+  const cv = $("boxes"), x = cv.getContext("2d");
+  cv.width = w; cv.height = h;
+  const f = Math.max(14, w / 32);
+  x.font = `600 ${f}px system-ui`; x.lineWidth = Math.max(2, w / 220);
+  for (const { score, name, box: [cx, cy, bw, bh] } of hits) {
+    const l = (cx - bw / 2) * w, t = (cy - bh / 2) * h, label = `${name} ${Math.round(score * 100)}%`;
+    x.strokeStyle = x.fillStyle = "#4be08d";
+    x.strokeRect(l, t, bw * w, bh * h);
+    const top = Math.max(0, t - f * 1.35);
+    x.fillRect(l, top, x.measureText(label).width + 10, f * 1.35);
+    x.fillStyle = "#04120a"; x.fillText(label, l + 5, top + f);
+  }
+}
+
+async function scan(source, w, h) {
+  const size = +$("size").value, t = performance.now();
+  const out = await session.run({ [session.inputNames[0]]: toTensor(source, size) });
+  const hits = read(out), ms = performance.now() - t;
+  draw(hits, w, h);
+  done++;
+  if (done > 1) times.push(ms);            // the first scan is a warm-up
+  if (times.length > 20) times.shift();
+  $("last").textContent = ms.toFixed(0) + " ms" + (done === 1 ? " (warm-up)" : "");
+  $("count").textContent = done;
+  $("found").textContent = hits.map(d => d.name).join(", ") || "nothing";
+  if (times.length) {
+    const a = times.reduce((p, c) => p + c, 0) / times.length;
+    $("avg").textContent = a.toFixed(0) + " ms"; $("fps").textContent = (1000 / a).toFixed(1);
+    $("copy").disabled = false;
+  }
+}
+
+function fail(e) {
+  stop();
+  const s = $("size").value;
+  say(`Scan failed at ${s} pixels: ${e.message}` + (s !== "640" ? " This model file may only accept 640. Switch back and try again." : ""), true);
+}
+
+async function loop() {
+  if (!running) return;
+  const v = $("video");
+  if (v.videoWidth && !busy) {
+    busy = true;
+    try { await scan(v, v.videoWidth, v.videoHeight); } catch (e) { fail(e); }
+    busy = false;
+  }
+  if (running) setTimeout(loop, 0);
+}
+
+function stop() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; $("cam").textContent = "Start camera";
+}
+
+$("cam").onclick = async () => {
+  if (running) { stop(); say("Stopped."); return; }
+  if (!navigator.mediaDevices) { say("The camera needs an https link, or localhost.", true); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1280 } }, audio: false });
+    const v = $("video"); v.srcObject = stream; v.hidden = false; $("img").hidden = true;
+    await v.play();
+    reset(); running = true; $("cam").textContent = "Stop camera";
+    say("Scanning. Let it run for about a minute, then read the average.");
+    loop();
+  } catch (e) { stop(); say("The camera did not start: " + e.message, true); }
+};
+
+$("photo").onchange = async e => {
+  const file = e.target.files[0]; e.target.value = "";
+  if (!file) return;
+  if (!session) { say("Load the model first.", true); return; }
+  stop();
+  const im = $("img"), url = URL.createObjectURL(file);
+  im.src = url;
+  try {
+    await im.decode();
+    im.hidden = false; $("video").hidden = true;
+    while (busy) await new Promise(r => setTimeout(r, 30));
+    busy = true; reset(); say("Scanning the photo 6 times...");
+    for (let i = 0; i < 6; i++) { await scan(im, im.naturalWidth, im.naturalHeight); await new Promise(r => setTimeout(r, 0)); }
+    say("Done.");
+  } catch (err) { fail(err); }
+  busy = false; URL.revokeObjectURL(url);
+};
+
+$("size").onchange = reset;
+$("modelFile").onchange = async e => { const f = e.target.files[0]; if (f) load(await f.arrayBuffer()); };
+$("copy").onclick = async () => {
+  const text = `D-FINE test | size ${$("size").value} | avg ${$("avg").textContent} | ${$("fps").textContent} scans/s | ${done} scans | threads ${$("threads").textContent} | ${navigator.userAgent}`;
+  try { await navigator.clipboard.writeText(text); say("Results copied."); } catch { say(text); }
+};
+
+(async () => {
+  if (!window.ort) { say("Could not download the ONNX runtime. Check your internet and reload.", true); return; }
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/";
+  try {
+    say("Fetching model.onnx...");
+    const r = await fetch("model.onnx");
+    if (!r.ok) throw 0;
+    await load(await r.arrayBuffer());
+  } catch { say("No model.onnx found beside this page. Tap \"Choose model file\"."); }
+})();
+</script>
+</body>
+</html>
