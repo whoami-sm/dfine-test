@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AR length test</title>
+<style>
+  *{box-sizing:border-box}
+  [hidden]{display:none!important}
+  body{margin:0;font-family:system-ui,sans-serif;background:#0f1a14;color:#eef5f0}
+  button{width:100%;min-height:60px;border:0;border-radius:14px;font:700 19px system-ui,sans-serif}
+  #start{min-height:100vh;min-height:100dvh;padding:32px 24px 40px;display:flex;flex-direction:column;justify-content:space-between}
+  #intro{flex-grow:1;display:flex;flex-direction:column;justify-content:center;gap:12px}
+  h1{margin:0;font-size:34px;line-height:1.15}
+  p{margin:0}
+  #intro p{font-size:18px;line-height:1.45;color:#b9cdc1}
+  #go{background:#4be08d;color:#04120a}
+  #go:disabled{opacity:.5}
+  #msg{font-size:18px;line-height:1.45;font-weight:600;overflow-wrap:anywhere}
+  #go:not([hidden]) + #msg:not(:empty){margin-top:16px}
+  #ar{display:none}
+  #ar.on{display:block;position:fixed;inset:0;overflow:hidden}
+  #hint{position:absolute;left:24px;right:24px;top:56px;padding:14px 16px;border-radius:14px;background:#0f1a14;color:#eef5f0;font-size:18px;line-height:1.35;font-weight:600;text-align:center}
+  #shapes{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  #shapes polygon{fill:none;stroke:#4be08d;stroke-width:4;stroke-linejoin:round}
+  .tag{position:absolute;left:0;top:0;height:40px;padding:0 12px;display:flex;align-items:center;border-radius:8px;background:#4be08d;color:#04120a;font-size:20px;font-weight:700;white-space:nowrap;pointer-events:none}
+  #stop{position:absolute;left:24px;right:24px;bottom:40px;width:auto;background:#0f1a14;color:#eef5f0}
+</style>
+</head>
+<body>
+<main id="start">
+  <div id="intro">
+    <h1>AR length test</h1>
+    <p>Lay the item flat and straight, then start.</p>
+  </div>
+  <div>
+    <button id="go" disabled>Loading...</button>
+    <p id="msg" role="status"></p>
+  </div>
+</main>
+
+<div id="ar">
+  <svg id="shapes" aria-hidden="true"></svg>
+  <div id="tags"></div>
+  <p id="hint">Move your phone slowly</p>
+  <button id="stop">Stop</button>
+</div>
+
+<!-- The model runs in the background so the camera view stays smooth. -->
+<script type="text/plain" id="worker">
+const SIZE = 320, MIN_SCORE = 0.3;
+let session = null;
+
+function toTensor(px) {
+  const n = SIZE * SIZE, out = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) {
+    out[i] = px[i * 4] / 255; out[n + i] = px[i * 4 + 1] / 255; out[2 * n + i] = px[i * 4 + 2] / 255;
+  }
+  return new ort.Tensor("float32", out, [1, 3, SIZE, SIZE]);
+}
+
+function overlap(a, b) {
+  const w = Math.min(a[0] + a[2] / 2, b[0] + b[2] / 2) - Math.max(a[0] - a[2] / 2, b[0] - b[2] / 2);
+  const h = Math.min(a[1] + a[3] / 2, b[1] + b[3] / 2) - Math.max(a[1] - a[3] / 2, b[1] - b[3] / 2);
+  if (w <= 0 || h <= 0) return 0;
+  return w * h / (a[2] * a[3] + b[2] * b[3] - w * h);
+}
+
+function read(out) {
+  const scores = out.logits, boxes = out.pred_boxes, [, q, c] = scores.dims, hits = [];
+  for (let i = 0; i < q; i++) {
+    let best = -Infinity, k = 0;
+    for (let j = 0; j < c; j++) { const v = scores.data[i * c + j]; if (v > best) { best = v; k = j; } }
+    const score = 1 / (1 + Math.exp(-best));
+    if (score >= MIN_SCORE) hits.push({ score, k, box: Array.from(boxes.data.slice(i * 4, i * 4 + 4)) });
+  }
+  hits.sort((a, b) => b.score - a.score);
+  // one label per item: drop a second box that sits on the same item
+  return hits.filter((h, i) => !hits.slice(0, i).some(o => overlap(o.box, h.box) > 0.7));
+}
+
+onmessage = async ({ data }) => {
+  try {
+    if (data.load) {
+      importScripts(data.ort + "ort.min.js");
+      ort.env.wasm.wasmPaths = data.ort;
+      ort.env.wasm.numThreads = 1;
+      const r = await fetch(data.load);
+      if (!r.ok) throw new Error("model.onnx not found");
+      session = await ort.InferenceSession.create(await r.arrayBuffer(), { executionProviders: ["wasm"] });
+      postMessage({ ready: true });
+    } else {
+      const out = await session.run({ [session.inputNames[0]]: toTensor(data.px) });
+      postMessage({ hits: read(out) });
+    }
+  } catch (e) { postMessage({ error: String(e && e.message || e) }); }
+};
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const NAMES = ["Clear bottle", "Coloured bottle", "Detergent bottle", "Food tub", "Carrier bag"];
+const SIZE = 320;
+const ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/";
+const NO_AR = "This phone can't run AR in the browser.";
+
+let worker = null;
+let gl = null, small = null;      // WebGL context, and the copier that shrinks the camera picture
+let xr = null, layer = null, binding = null, space = null, hits = null;
+let plane = null;                 // the surface: a point on it and the direction it faces
+let shot = null;                  // the camera position for the picture the model is reading now
+let items = [];                   // what is drawn on the screen
+let blind = 0;                    // frames without a camera picture
+
+/* ---------- small 3D helpers (matrices are column-major, as WebXR gives them) ---------- */
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const gap = (a, b) => Math.hypot(...sub(a, b));
+
+// The line that leaves the camera through one point of the picture (x and y run from -1 to 1).
+// Returns the place where it meets the surface, in metres, or null.
+function onSurface(x, y, cam) {
+  const p = cam.proj, m = cam.pose, at = [m[12], m[13], m[14]];
+  const vx = (x + p[8]) / p[0], vy = (y + p[9]) / p[5];
+  const dir = [0, 1, 2].map(i => m[i] * vx + m[4 + i] * vy - m[8 + i]);
+  const facing = dot(dir, cam.plane.normal);
+  if (Math.abs(facing) < 1e-4) return null;
+  const t = dot(sub(cam.plane.point, at), cam.plane.normal) / facing;
+  return t > 0 ? at.map((v, i) => v + dir[i] * t) : null;
+}
+
+// A place in the room back to a point on the screen, in pixels.
+function onScreen(q, inv, p, w, h) {
+  const v = [0, 1, 2].map(i => inv[i] * q[0] + inv[4 + i] * q[1] + inv[8 + i] * q[2] + inv[12 + i]);
+  if (v[2] > -0.01) return null;
+  const x = (p[0] * v[0] + p[8] * v[2]) / -v[2], y = (p[5] * v[1] + p[9] * v[2]) / -v[2];
+  return [(x + 1) / 2 * w, (1 - y) / 2 * h];
+}
+
+/* ---------- camera picture ---------- */
+// The model learned from 3:4 and square photos, so it gets the middle 3:4 part of the tall screen.
+function cropOf(w, h) {
+  const shape = w < h ? 3 / 4 : 4 / 3;
+  return w / h < shape ? [1, w / h / shape] : [shape / (w / h), 1];
+}
+
+function makeCopier() {
+  const shader = (type, text) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, text); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, shader(gl.VERTEX_SHADER, `#version 300 es
+    void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`));
+  gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float;
+    uniform sampler2D cam; uniform vec2 crop; out vec4 colour;
+    void main() {
+      vec3 sum = vec3(0.0);
+      for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+        vec2 q = (gl_FragCoord.xy - 0.5 + (vec2(i, j) + 0.5) / 4.0) / ${SIZE}.0;
+        sum += texture(cam, 0.5 + (vec2(q.x, 1.0 - q.y) - 0.5) * crop).rgb;
+      }
+      colour = vec4(sum / 16.0, 1.0);
+    }`));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  const tex = gl.createTexture(), fb = gl.createFramebuffer(), smooth = gl.createSampler();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, SIZE, SIZE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.samplerParameteri(smooth, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.samplerParameteri(smooth, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.samplerParameteri(smooth, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.samplerParameteri(smooth, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return { prog, fb, smooth, crop: gl.getUniformLocation(prog, "crop") };
+}
+
+// Shrinks the camera picture to 320 x 320 and returns its pixels, top row first.
+function grab(picture, crop) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, small.fb);
+  gl.viewport(0, 0, SIZE, SIZE);
+  gl.useProgram(small.prog);
+  gl.uniform2f(small.crop, crop[0], crop[1]);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, picture);
+  gl.bindSampler(0, small.smooth);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const px = new Uint8Array(SIZE * SIZE * 4);
+  gl.readPixels(0, 0, SIZE, SIZE, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  gl.bindSampler(0, null);
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  return px;
+}
+
+/* ---------- from a box to a length ---------- */
+function measure({ k, box: [cx, cy, bw, bh] }, cam) {
+  const at = (x, y) => onSurface((x * 2 - 1) * cam.crop[0], (1 - y * 2) * cam.crop[1], cam);
+  const l = cx - bw / 2, r = cx + bw / 2, t = cy - bh / 2, b = cy + bh / 2;
+  const corners = [at(l, t), at(r, t), at(r, b), at(l, b)];
+  const [top, bottom, left, right] = [at(cx, t), at(cx, b), at(l, cy), at(r, cy)];
+  if ([...corners, top, bottom, left, right].some(q => !q)) return null;
+  const cm = Math.max(gap(top, bottom), gap(left, right)) * 100;   // the longer side of the box
+  return { corners, text: `${NAMES[k]} · ${Math.round(cm)} cm` };
+}
+
+function show(list) {
+  $("shapes").replaceChildren(); $("tags").replaceChildren();
+  items = list.map(({ corners, text }) => {
+    const shape = document.createElementNS("http://www.w3.org/2000/svg", "polygon"), tag = document.createElement("div");
+    tag.className = "tag"; tag.textContent = text;
+    shape.style.visibility = tag.style.visibility = "hidden";
+    $("shapes").append(shape); $("tags").append(tag);
+    return { corners, shape, tag };
+  });
+}
+
+// Keeps every box on its item while the phone moves.
+function place(view) {
+  const w = $("ar").clientWidth, h = $("ar").clientHeight;
+  for (const { corners, shape, tag } of items) {
+    const pts = view && corners.map(q => onScreen(q, view.transform.inverse.matrix, view.projectionMatrix, w, h));
+    const ok = pts && pts.every(Boolean);
+    shape.style.visibility = tag.style.visibility = ok ? "visible" : "hidden";
+    if (!ok) continue;
+    shape.setAttribute("points", pts.map(p => p.map(v => v.toFixed(1)).join(",")).join(" "));
+    const x = Math.min(...pts.map(p => p[0])) - 2, y = Math.min(...pts.map(p => p[1])) - 50;
+    tag.style.transform = `translate(${Math.max(8, Math.min(x, w - tag.offsetWidth - 8))}px, ${Math.max(8, y)}px)`;
+  }
+}
+
+/* ---------- one AR frame ---------- */
+function onFrame(time, frame) {
+  if (!xr) return;
+  xr.requestAnimationFrame(onFrame);
+  const pose = frame.getViewerPose(space), view = pose && pose.views[0];
+  try {
+    if (view) {
+      const hit = frame.getHitTestResults(hits)[0], spot = hit && hit.getPose(space);
+      if (spot) {
+        const m = spot.transform.matrix;
+        plane = { point: [m[12], m[13], m[14]], normal: [m[4], m[5], m[6]] };
+        $("hint").hidden = true;
+      }
+      if (plane && !shot) {
+        const picture = view.camera && binding.getCameraImage(view.camera);
+        if (picture) {
+          blind = 0;
+          const crop = cropOf(view.camera.width, view.camera.height);
+          const px = grab(picture, crop);
+          shot = { from: xr, crop, plane, proj: Array.from(view.projectionMatrix), pose: Array.from(view.transform.matrix) };
+          worker.postMessage({ px }, [px.buffer]);
+        } else if (++blind > 300) return finish("This phone did not share its camera picture with the page.");
+      }
+    }
+    place(view);
+  } catch (e) { return finish("AR stopped: " + e.message); }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+/* ---------- start and stop ---------- */
+async function begin() {
+  $("go").disabled = true; $("msg").textContent = "";
+  try {
+    const s = await navigator.xr.requestSession("immersive-ar", {
+      requiredFeatures: ["hit-test", "camera-access", "dom-overlay"],
+      domOverlay: { root: $("ar") }
+    });
+    xr = s;
+    s.addEventListener("end", () => { if (xr === s) closed(); });
+    $("ar").className = "on"; $("hint").hidden = false;
+    plane = null; blind = 0; show([]);
+    if (!gl) {
+      gl = document.createElement("canvas").getContext("webgl2", { xrCompatible: true, alpha: true });
+      if (!gl) throw new Error("WebGL 2 is not available");
+      small = makeCopier();
+    }
+    await gl.makeXRCompatible();
+    layer = new XRWebGLLayer(s, gl);
+    binding = new XRWebGLBinding(s, gl);
+    s.updateRenderState({ baseLayer: layer });
+    space = await s.requestReferenceSpace("local");
+    hits = await s.requestHitTestSource({ space: await s.requestReferenceSpace("viewer") });
+    s.requestAnimationFrame(onFrame);
+  } catch (e) {
+    const why = e.name === "NotSupportedError" ? NO_AR
+      : e.name === "NotAllowedError" || e.name === "SecurityError" ? "AR needs your permission to use the camera. Allow it, then tap Start again."
+      : "AR did not start: " + e.message;
+    if (xr) finish(why); else { $("msg").textContent = why; $("go").disabled = false; }
+  }
+}
+
+function closed() {
+  xr = layer = binding = space = hits = plane = null;
+  show([]);
+  $("ar").className = ""; $("go").disabled = false;
+}
+
+function finish(why) {
+  const s = xr;
+  $("msg").textContent = why || "";
+  if (s) { closed(); s.end().catch(() => {}); }
+}
+
+$("go").onclick = begin;
+$("stop").onclick = () => finish();
+
+(async () => {
+  const able = navigator.xr && await navigator.xr.isSessionSupported("immersive-ar").catch(() => false);
+  if (!able) { $("go").hidden = true; $("msg").textContent = NO_AR; return; }
+  worker = new Worker(URL.createObjectURL(new Blob([$("worker").textContent], { type: "text/javascript" })));
+  worker.onmessage = ({ data }) => {
+    if (data.ready) { $("go").disabled = false; $("go").textContent = "Start"; return; }
+    if (data.error) {
+      shot = null;
+      if (xr) finish("The scan failed: " + data.error);
+      else if ($("go").textContent !== "Start") { $("go").hidden = true; $("msg").textContent = "The model did not load. Check your internet and reload the page. (" + data.error + ")"; }
+      return;
+    }
+    const cam = shot; shot = null;
+    if (xr && cam && cam.from === xr) show(data.hits.map(h => measure(h, cam)).filter(Boolean));
+  };
+  worker.postMessage({ load: new URL("model.onnx?v=cykkle5", location.href).href, ort: ORT });
+})();
+</script>
+</body>
+</html>
